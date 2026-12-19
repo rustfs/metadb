@@ -217,7 +217,7 @@ impl LifecycleStorageEngine {
     pub fn end_command(&self, commit: bool) -> Result<()> {
         let previous = self
             .command_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 cur.checked_sub(1)
             })
             .map_err(|_| {

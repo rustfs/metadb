@@ -17,6 +17,7 @@ metadb-storage = { workspace = true }
 wincode = { workspace = true }
 bytes = { workspace = true }
 openraft = { workspace = true }
+openraft-legacy = { version = "0.10.2", features = ["serde"] }
 serde = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
