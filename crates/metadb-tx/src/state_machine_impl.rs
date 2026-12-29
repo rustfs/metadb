@@ -651,6 +651,14 @@ impl TxStateMachineHandler {
         self.meta.read().unwrap().range.clone()
     }
 
+    pub fn checkpoint_route(
+        checkpoint: &DurableShardCheckpoint,
+    ) -> Result<(ShardEpoch, CompositeKeyRange)> {
+        let route: PersistedShardRouteMeta = codec::deserialize(&checkpoint.descriptor_bytes)
+            .map_err(|e| MetaDbError::CodecError(format!("shard route: {e}")))?;
+        Ok((route.epoch, route.range))
+    }
+
     /// True iff `FenceShardRangeForSplit` has narrowed this shard's range and neither
     /// `UpdateShardRangeOnSplit` (which deletes right-half keys) nor `RestoreShardRange`
     /// has committed yet.
@@ -2552,6 +2560,13 @@ impl TxStateMachineHandler {
                 restored_range,
                 new_epoch,
             } => {
+                // Cleanup can commit after the leader checked the marker but
+                // before this command applies, without changing the epoch.
+                if Self::read_latest_in_apply(engine, SPLIT_FENCE_RESTORABLE_KEY)?.is_none() {
+                    return Err(MetaDbError::SplitDeferred(
+                        "split fence already closed".into(),
+                    ));
+                }
                 engine.apply_committed_delete(
                     SPLIT_FENCE_RESTORABLE_KEY.to_vec(),
                     commit_hlc,
@@ -3458,10 +3473,8 @@ impl ShardApplyHandler for TxStateMachineHandler {
         engine: &LifecycleStorageEngine,
     ) {
         if !checkpoint.descriptor_bytes.is_empty() {
-            if let Ok(decoded) =
-                codec::deserialize::<PersistedShardRouteMeta>(&checkpoint.descriptor_bytes)
-            {
-                *self.meta.write().unwrap() = decoded;
+            if let Ok((epoch, range)) = Self::checkpoint_route(checkpoint) {
+                *self.meta.write().unwrap() = PersistedShardRouteMeta { epoch, range };
             }
         }
         self.attr_agg.clear_all();

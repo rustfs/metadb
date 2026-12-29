@@ -322,7 +322,13 @@ impl ShardRaftGroup {
         // stays unready until apply catches it.
         let replay_target = log_store.committed_or_purged_index();
         let replay_state = if let Some(target) = replay_target {
-            match raft.wait_for_recovery(Some(Duration::from_secs(5))).await {
+            // The listener is not serving AppendEntries yet. Waiting for a fresh
+            // leader commit here blocks the very RPC that would supply it.
+            match raft
+                .wait(Some(Duration::from_secs(5)))
+                .applied_index_at_least(Some(target), "replay durable startup commit")
+                .await
+            {
                 Ok(_) => REPLAY_CAUGHT_UP,
                 Err(error) => {
                     tracing::warn!(

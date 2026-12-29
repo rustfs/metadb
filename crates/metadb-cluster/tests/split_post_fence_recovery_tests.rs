@@ -258,6 +258,62 @@ async fn fenced_split_finishes_on_restart_with_new_retained_range_transaction() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_joining_replica_cannot_replace_the_only_copy_of_the_right_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let boundary = MetaKey::encode_pid_prefix_start(500);
+    let right = CompositeKeyRange::new(boundary.clone(), vec![2]).unwrap();
+    {
+        let fixture = open(dir.path()).await;
+        fixture
+            .tx
+            .init_dir_attr(ROOT_INODE_ID, ROOT_INODE_ID, 7, 0o755)
+            .await
+            .unwrap();
+        fixture
+            .tx
+            .mkdir(ROOT_INODE_ID, "right", 900, 7, 0o755)
+            .await
+            .unwrap();
+        fixture
+            .tx
+            .create_file(900, "ack", (1 << 63) + 901, 901, 7, 0o644, 20)
+            .await
+            .unwrap();
+
+        // The previous leader fenced the parent and asked this node to join
+        // the child, but never delivered the snapshot containing "ack".
+        let (epoch, parent, _) = fixture.cell.lookup_local_handle(1).unwrap();
+        let new_epoch = epoch.bump_version();
+        let cmd = TxRaftCmd::FenceShardRangeForSplit {
+            new_range: CompositeKeyRange::new(vec![1], boundary).unwrap(),
+            new_epoch,
+        };
+        parent
+            .propose(
+                epoch,
+                fixture.clock.now(),
+                metadb_tx::command_payload(&cmd).unwrap(),
+            )
+            .await
+            .unwrap();
+        fixture
+            .cell
+            .open_joining_shard(42, right.clone(), new_epoch, false)
+            .await
+            .unwrap();
+        fixture.host.shutdown_all_no_flush().await.unwrap();
+    }
+
+    let fixture = open(dir.path()).await;
+    let (_, child, handler) = fixture.cell.lookup_local_handle(42).unwrap();
+    assert_eq!(handler.key_range(), right);
+    assert_eq!(child.voter_count(), 0);
+    assert!(!fixture.cell.list_routes().iter().any(|r| r.shard_id == 42));
+    assert!(fixture.tx.lookup(900, "ack").await.unwrap().is_some());
+    fixture.host.shutdown_all().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_transaction_record_in_pending_split_still_aborts_startup() {
     let dir = tempfile::tempdir().unwrap();
     {
