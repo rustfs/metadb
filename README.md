@@ -85,7 +85,7 @@ Phase labels below mean the crates and the tests described in [docs/en/testing.m
 
 ## Build & Test
 
-The toolchain is pinned to Rust **1.100.0** in `rust-toolchain.toml` (`rustfmt`, `clippy`). Crate edition stays `2021`.
+`rust-toolchain.toml` selects stable Rust with `rustfmt` and `clippy`. CI uses Rust **1.101.0**. Crates use edition `2021`.
 
 ```bash
 cargo fmt --all -- --check

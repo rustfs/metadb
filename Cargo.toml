@@ -28,7 +28,6 @@ metadb-raft = { path = "crates/metadb-raft", version = "0.1.0" }
 metadb-tx = { path = "crates/metadb-tx", version = "0.1.0" }
 metadb-cluster = { path = "crates/metadb-cluster", version = "0.1.0" }
 metadb-proxy = { path = "crates/metadb-proxy", version = "0.1.0" }
-metadb-server = { path = "crates/metadb-server", version = "0.1.0" }
 metadb-transport = { path = "crates/metadb-transport", version = "0.1.0" }
 metadb-security = { path = "crates/metadb-security", version = "0.1.0" }
 bytes = "1.12.2"
@@ -37,7 +36,7 @@ prost = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
 wincode = { version = "0.6.3", features = ["derive"] }
 serde-wincode = "0.1.2"
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14.11"
 tonic-prost = "0.14.11"

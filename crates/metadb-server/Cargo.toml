@@ -28,7 +28,7 @@ metadb-transport = { workspace = true }
 metadb-security = { workspace = true }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "http2", "server"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+hyper-util = { version = "0.1.23", features = ["tokio"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0.157"
