@@ -8,6 +8,7 @@ use std::time::Duration;
 use metadb_cluster::meta_cache::{CompositeMetaCache, CompositeShardRoute};
 use metadb_cluster::{
     DurableCellManager, DurableGlobalManager, DurableIdAllocator, ShardHealthState, ShardSplitMode,
+    SplitCrashPoint,
 };
 use metadb_core::{CompositeKeyRange, HybridLogicalClock, MetaKey, ShardEpoch, ROOT_INODE_ID};
 use metadb_raft::{MultiRaftTransportServer, RaftNodeOptions, ShardGroupHost};
@@ -348,6 +349,121 @@ async fn boot_three_voter_cell_with_cp(
     }
 
     (n1, n2, n3)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_reopens_promoted_child_without_publishing_an_unfinished_split() {
+    let dir = tempdir().unwrap();
+    let (n1, n2, n3) = boot_three_voter_cell_with_cp(dir.path()).await;
+    n2.cell
+        .install_joined_membership(n1.cell.list_routes())
+        .unwrap();
+    n1.tx
+        .init_dir_attr(ROOT_INODE_ID, ROOT_INODE_ID, 0, 0o755)
+        .await
+        .unwrap();
+    for pid in [100, 600] {
+        n1.tx
+            .mkdir(ROOT_INODE_ID, &format!("dir_{pid}"), pid, 1, 0o755)
+            .await
+            .unwrap();
+        n1.tx
+            .create_file(pid, "ack", 1000 + pid, 2000 + pid, 1, 0o644, 64)
+            .await
+            .unwrap();
+    }
+    n1.cell
+        .set_split_crash_point(Some(SplitCrashPoint::AfterChildPromotion));
+    let err = n1
+        .cell
+        .maybe_split_or_isolate_shard(1, true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected split crash"), "{err}");
+    let child = n1
+        .host
+        .all_groups()
+        .into_iter()
+        .find(|g| g.shard_id() > 3)
+        .unwrap()
+        .shard_id();
+    let unpublished = |cell: &DurableCellManager| {
+        assert!(!cell.list_routes().iter().any(|r| r.shard_id == child));
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, parent, handler) = n2.cell.lookup_local_handle(1).unwrap();
+        let replica = n2.host.get_group(child).unwrap();
+        while !handler.has_restorable_split_fence(&parent.engine())
+            || !replica
+                .uniform_voter_addrs()
+                .is_ok_and(|voters| voters.len() == 3)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    unpublished(&n2.cell);
+    let addr = n2.addr.clone();
+    n2.crash().await;
+
+    // A voter must recover its durable prefix before the listener is started.
+    // No leader heartbeat can arrive while open_or_bootstrap is still running.
+    let root = dir.path().join("n2");
+    let host = Arc::new(
+        ShardGroupHost::open(
+            2,
+            root.join("be"),
+            Arc::new(ShardedBlockCache::new(8 * 1024 * 1024)),
+            Arc::new(HybridLogicalClock::new()),
+        )
+        .unwrap(),
+    );
+    let reopened = tokio::time::timeout(
+        Duration::from_secs(5),
+        DurableCellManager::open_or_bootstrap(
+            1,
+            root.join("cell_1"),
+            host.clone(),
+            addr,
+            true,
+            usize::MAX,
+            LsmEngineConfig::default(),
+            RaftNodeOptions::default(),
+            Arc::new(DurableIdAllocator::open_for_node(root.join("alloc"), 2).unwrap()),
+            Arc::new(CompositeMetaCache::new()),
+        ),
+    )
+    .await
+    .expect("local replay must not wait for a new leader commit")
+    .unwrap();
+    unpublished(&reopened);
+    let (_, replica, _) = reopened.lookup_local_handle(child).unwrap();
+    assert_eq!(replica.uniform_voter_addrs().unwrap().len(), 3);
+    assert!(replica
+        .engine()
+        .get(
+            &MetaKey::child(600, "ack").encode(),
+            metadb_core::HlcTimestamp(u64::MAX)
+        )
+        .unwrap()
+        .is_some());
+    host.shutdown_all().await.unwrap();
+    n1.cell.set_split_crash_point(None);
+    n1.cell
+        .maybe_split_or_isolate_shard(1, false)
+        .await
+        .unwrap();
+    assert!(n1.tx.lookup(600, "ack").await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !n3.cell.list_routes().iter().any(|r| r.shard_id == child) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    n3.stop().await;
+    n1.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

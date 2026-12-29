@@ -1,6 +1,7 @@
 //! 3-Stage Recoverable `ExecuteSplit` Worker (`PID`-Boundary & `DualModeFineGrained` Sub-Shards,
 //! `Resolutions B14, B15, B17`).
 
+use openraft::async_runtime::watch::WatchReceiver;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ pub enum SplitCrashPoint {
     AfterFence,
     AfterFlush,
     AfterChildDirRename,
+    AfterChildPromotion,
     AfterParentKeyDelete,
 }
 
@@ -193,7 +195,8 @@ impl RaftShardSplitWorker {
         }
         // Never publish an epoch older than the one already applied. A stale plan must
         // not rewind `version` and then re-fence a range that a newer split already owns.
-        let current_version = parent_group.current_epoch().version;
+        let parent_epoch = parent_group.current_epoch();
+        let current_version = parent_epoch.version;
         if current_version > target_version {
             return Err(MetaDbError::ShardRoutingError(
                 "split plan is older than the current parent epoch".into(),
@@ -212,9 +215,7 @@ impl RaftShardSplitWorker {
         // only the retained range. It must not prevent finishing publication of
         // the child after a crash, and its state remains on the original parent.
         if !already_fenced {
-            let (_, snap) = parent_group
-                .linearizable_read(parent_group.current_epoch())
-                .await?;
+            let (_, snap) = parent_group.linearizable_read(parent_epoch).await?;
             let eng = parent_group.engine();
             // Expiration only permits recovery; it never proves that a pending
             // intent is aborted. Drain every transaction before copying a shard.
@@ -271,8 +272,8 @@ impl RaftShardSplitWorker {
         }
 
         let new_parent_epoch = ShardEpoch {
-            conf_ver: parent_group.current_epoch().conf_ver,
-            version: target_version.max(parent_group.current_epoch().version),
+            conf_ver: parent_epoch.conf_ver,
+            version: target_version,
         };
         let peer_addrs: BTreeMap<u64, String> = parent_route
             .peers
@@ -312,11 +313,7 @@ impl RaftShardSplitWorker {
             };
             let fence_payload = metadb_tx::command_payload(&fence_cmd)?;
             parent_group
-                .propose(
-                    parent_group.current_epoch(),
-                    host.clock().now(),
-                    fence_payload,
-                )
+                .propose(parent_epoch, host.clock().now(), fence_payload)
                 .await?;
         }
         Self::bail_crash(crash_at, SplitCrashPoint::AfterFence)?;
@@ -339,9 +336,7 @@ impl RaftShardSplitWorker {
         )?;
 
         // Stage B.2: Partition all `0x01..0x06` entries by `affinity_key_for_raw_entry` (`0x07` stays on parent!).
-        let (_, snap_full) = parent_group
-            .linearizable_read(parent_group.current_epoch())
-            .await?;
+        let (_, snap_full) = parent_group.linearizable_read(new_parent_epoch).await?;
         let all_raw = parent_group
             .engine()
             .scan_with_snapshot(&[0x01], &[0x08], &snap_full)?;
@@ -616,67 +611,18 @@ impl RaftShardSplitWorker {
                 .wait_for_leader(std::time::Duration::from_secs(10))
                 .await?;
 
-            let target_voters: std::collections::BTreeSet<u64> =
-                peer_addrs.keys().copied().collect();
-            let current_voters: std::collections::BTreeSet<u64> = child_group
-                .uniform_voter_addrs()
-                .unwrap_or_default()
-                .into_keys()
-                .collect();
-            if current_voters != target_voters {
-                for (&peer_id, peer_addr) in &peer_addrs {
-                    if peer_id == local_id {
-                        continue;
-                    }
-                    host.channel_pool()
-                        .open_joining_shard(
-                            peer_addr,
-                            metadb_proto::OpenJoiningShardRequest {
-                                cell_id: parent_route.cell_id,
-                                shard_id: child_shard_id,
-                                start_key: right_range.start_key.clone(),
-                                end_key: right_range.end_key.clone(),
-                                initial_epoch: Some(metadb_proto::ShardEpochProto {
-                                    conf_ver: 1,
-                                    version: target_version,
-                                }),
-                                use_jumbo_dedicated_root: false,
-                            },
-                        )
-                        .await?;
-                }
-                let min_matched = child_group.prepare_learner_snapshot().await?;
-                let learners: Vec<(u64, String)> = peer_addrs
-                    .iter()
-                    .filter(|(&nid, _)| nid != local_id && !current_voters.contains(&nid))
-                    .map(|(&nid, addr)| (nid, addr.clone()))
-                    .collect();
-                if !learners.is_empty() {
-                    metadb_raft::ConfChangeOrchestrator::add_learners_and_promote_voters(
-                        child_group.raft(),
-                        &learners,
-                        target_voters,
-                        64,
-                        std::time::Duration::from_secs(20),
-                        min_matched,
-                    )
-                    .await?;
-                } else {
-                    metadb_raft::ConfChangeOrchestrator::change_voters(
-                        child_group.raft(),
-                        target_voters,
-                    )
-                    .await?;
-                }
-                let _ = child_group.wait_uniform_voter_addrs().await?;
-            }
+            Self::promote_child(
+                host,
+                parent_route.cell_id,
+                &child_group,
+                &right_range,
+                target_version,
+                &peer_addrs,
+            )
+            .await?;
         }
 
-        host.record_registry_state(
-            child_shard_id,
-            RegistryShardState::Active { peers: peer_addrs },
-        )?;
-
+        Self::bail_crash(crash_at, SplitCrashPoint::AfterChildPromotion)?;
         // Commit `UpdateShardRangeOnSplit` cleanup on `S_parent` (`epoch.version = target_version`).
         let update_cmd = TxRaftCmd::UpdateShardRangeOnSplit {
             new_range: left_range.clone(),
@@ -687,7 +633,7 @@ impl RaftShardSplitWorker {
         };
         let payload = metadb_tx::command_payload(&update_cmd)?;
         parent_group
-            .propose(parent_group.current_epoch(), host.clock().now(), payload)
+            .propose(new_parent_epoch, host.clock().now(), payload)
             .await?;
         metadb_core::code_probe("probe.cluster.online_split_completed");
         Self::bail_crash(crash_at, SplitCrashPoint::AfterParentKeyDelete)?;
@@ -720,6 +666,113 @@ impl RaftShardSplitWorker {
         };
 
         Ok((new_parent_route, child_route, child_group, child_handler))
+    }
+
+    // An effective membership can be ahead of both commit and apply. Do not
+    // let it authorize deleting the parent's copy or publishing a child.
+    pub(crate) fn split_voters(group: &ShardRaftGroup) -> Option<BTreeMap<u64, String>> {
+        Self::committed_voters(&group.raft().metrics().borrow_watched())
+    }
+
+    fn committed_voters(
+        metrics: &openraft::RaftMetrics<metadb_raft::MetaDbTypeConfig>,
+    ) -> Option<BTreeMap<u64, String>> {
+        let membership = &metrics.committed_membership_config;
+        if membership.log_id() != metrics.membership_config.log_id()
+            || metrics.last_applied.as_ref()?.index < membership.log_id().as_ref()?.index
+        {
+            return None;
+        }
+        let config = membership.membership();
+        let [voters] = config.get_joint_config().as_slice() else {
+            return None;
+        };
+        voters
+            .iter()
+            .map(|id| Some((*id, config.get_node(id)?.addr.clone())))
+            .collect()
+    }
+
+    pub(crate) async fn promote_child(
+        host: &ShardGroupHost,
+        cell_id: metadb_core::CellId,
+        child_group: &ShardRaftGroup,
+        right_range: &CompositeKeyRange,
+        target_version: u64,
+        peer_addrs: &BTreeMap<u64, String>,
+    ) -> Result<()> {
+        let local_id = host.node_id();
+        let target_voters: std::collections::BTreeSet<u64> = peer_addrs.keys().copied().collect();
+        if Self::split_voters(child_group).as_ref() == Some(peer_addrs) {
+            return Ok(());
+        }
+        if child_group.current_leader() != Some(local_id) {
+            return Err(MetaDbError::SplitDeferred(
+                "child promotion needs its leader".into(),
+            ));
+        }
+        let current_voters: std::collections::BTreeSet<u64> =
+            child_group.applied_voter_addrs()?.into_keys().collect();
+        if current_voters != target_voters {
+            for (&peer_id, peer_addr) in peer_addrs {
+                if peer_id == local_id {
+                    continue;
+                }
+                host.channel_pool()
+                    .open_joining_shard(
+                        peer_addr,
+                        metadb_proto::OpenJoiningShardRequest {
+                            cell_id,
+                            shard_id: child_group.shard_id(),
+                            start_key: right_range.start_key.clone(),
+                            end_key: right_range.end_key.clone(),
+                            initial_epoch: Some(metadb_proto::ShardEpochProto {
+                                conf_ver: 1,
+                                version: target_version,
+                            }),
+                            use_jumbo_dedicated_root: false,
+                        },
+                    )
+                    .await?;
+            }
+            let min_matched = child_group.prepare_learner_snapshot().await?;
+            let learners: Vec<(u64, String)> = peer_addrs
+                .iter()
+                .filter(|(&nid, _)| nid != local_id && !current_voters.contains(&nid))
+                .map(|(&nid, addr)| (nid, addr.clone()))
+                .collect();
+            if !learners.is_empty() {
+                metadb_raft::ConfChangeOrchestrator::add_learners_and_promote_voters(
+                    child_group.raft(),
+                    &learners,
+                    target_voters,
+                    64,
+                    std::time::Duration::from_secs(20),
+                    min_matched,
+                )
+                .await?;
+            } else {
+                metadb_raft::ConfChangeOrchestrator::change_voters(
+                    child_group.raft(),
+                    target_voters,
+                )
+                .await?;
+            }
+        } else if child_group.uniform_voter_addrs().is_err() {
+            // The original leader may have stopped between the joint and uniform entries.
+            metadb_raft::ConfChangeOrchestrator::change_voters(child_group.raft(), target_voters)
+                .await?;
+        }
+        child_group
+            .raft()
+            .wait(Some(std::time::Duration::from_secs(5)))
+            .metrics(
+                |m| Self::committed_voters(m).as_ref() == Some(peer_addrs),
+                "split child voter set committed and applied",
+            )
+            .await
+            .map_err(|e| MetaDbError::SplitDeferred(e.to_string()))?;
+        Ok(())
     }
 
     fn bail_crash(crash_at: Option<SplitCrashPoint>, here: SplitCrashPoint) -> Result<()> {

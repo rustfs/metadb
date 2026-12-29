@@ -817,6 +817,23 @@ impl DurableCellManager {
         } else {
             self.host.shard_dir(shard_id)
         };
+        self.start_unpublished_replica(shard_id, &sdir, range, initial_epoch)
+            .await?;
+        self.host.record_registry_state(
+            shard_id,
+            RegistryShardState::Active {
+                peers: BTreeMap::new(),
+            },
+        )
+    }
+
+    async fn start_unpublished_replica(
+        &self,
+        shard_id: ShardId,
+        sdir: &Path,
+        range: CompositeKeyRange,
+        initial_epoch: ShardEpoch,
+    ) -> Result<()> {
         let wm = Arc::new(ShardWatermarkTracker::default());
         let handler = Arc::new(TxStateMachineHandler::new(
             shard_id,
@@ -829,7 +846,7 @@ impl DurableCellManager {
         let group = ShardRaftGroup::start(
             shard_id,
             self.host.node_id(),
-            &sdir,
+            sdir,
             self.host.block_cache().clone(),
             self.lsm_config.clone(),
             self.raft_opts.clone(),
@@ -840,13 +857,13 @@ impl DurableCellManager {
             self.host.channel_pool().clone(),
         )
         .await?;
+        if let Err(error) = group.state_machine().persist_joining_descriptor() {
+            self.host.router().remove_group(shard_id);
+            self.host.router().remove_local_proposer(shard_id);
+            let _ = group.shutdown().await;
+            return Err(error);
+        }
         self.host.register_running_group(group);
-        self.host.record_registry_state(
-            shard_id,
-            RegistryShardState::Active {
-                peers: BTreeMap::new(),
-            },
-        )?;
         self.handlers.write().unwrap().insert(shard_id, handler);
         Ok(())
     }
@@ -1074,6 +1091,36 @@ impl DurableCellManager {
                 self.meta_cache.upsert_route(synced_route);
             } else {
                 self.meta_cache.upsert_route(route);
+            }
+        }
+        // A joining child can have a durable snapshot before the parent publishes
+        // its route. Reopen that replica without initializing another Raft group.
+        for (id, state) in self.host.registry_entries() {
+            let reopen = {
+                let st = self.state.lock().unwrap();
+                !st.routes.contains_key(&id)
+                    && match state {
+                        RegistryShardState::PendingChildBoot { .. } => true,
+                        RegistryShardState::Active { peers } => {
+                            peers.is_empty()
+                                || st.split_plans.values().any(|p| {
+                                    p.child_shard_id == id && p.state == SplitPlanState::Planned
+                                })
+                        }
+                    }
+            };
+            if !reopen || handoff_blocks_local_open(&self.state_dir, id)? {
+                continue;
+            }
+            let dir = self.host.shard_dir(id);
+            if !dir.join("lsm/CURRENT").try_exists()? {
+                continue;
+            }
+            let cp = metadb_storage::ManifestLog::read_checkpoint_readonly(&dir.join("lsm"))?;
+            if !cp.descriptor_bytes.is_empty() {
+                let (epoch, range) = TxStateMachineHandler::checkpoint_route(&cp)?;
+                self.start_unpublished_replica(id, &dir, range, epoch)
+                    .await?;
             }
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1867,17 +1914,6 @@ impl DurableCellManager {
     /// Reconciles split child routes onto followers (or newly elected leaders after split failover)
     /// from the replicated `CELL_MANAGER_STATE` snapshot or contiguous local handler ranges.
     fn reconcile_follower_split_routes(&self) -> Result<()> {
-        let has_planned_split = self
-            .state
-            .lock()
-            .unwrap()
-            .split_plans
-            .values()
-            .any(|plan| plan.state == SplitPlanState::Planned);
-        if has_planned_split {
-            return Ok(());
-        }
-
         if let Ok(Some(record)) = self.replicated_control() {
             if let Ok(rep_state) = wincode::config::deserialize_exact::<PersistedCellState, _>(
                 &record.manager_body,
@@ -1957,6 +1993,7 @@ impl DurableCellManager {
             if p_range == parent_route.range
                 || p_range.start_key != parent_route.range.start_key
                 || p_range.end_key >= parent_route.range.end_key
+                || p_handler.has_restorable_split_fence(&p_group.engine())
             {
                 continue;
             }
@@ -1971,10 +2008,12 @@ impl DurableCellManager {
                     if c_group.current_epoch().version != p_epoch.version {
                         continue;
                     }
-                    let Ok(applied_voters) = c_group.applied_voter_addrs() else {
+                    let Some(applied_voters) = RaftShardSplitWorker::split_voters(&c_group) else {
                         continue;
                     };
-                    if applied_voters.is_empty() {
+                    if RaftShardSplitWorker::split_voters(&p_group).as_ref()
+                        != Some(&applied_voters)
+                    {
                         continue;
                     }
                     let mut updated_parent = parent_route.clone();
@@ -2154,9 +2193,19 @@ impl DurableCellManager {
                 .unwrap()
                 .insert(child_route.shard_id, h);
         }
+        // Preserve the pending parent/child association across a crash until
+        // CELL_MANAGER_STATE contains the child, including on a takeover.
+        let child_id = child_route.shard_id;
+        let peers = child_route
+            .peers
+            .iter()
+            .filter(|(_, (_, voter))| *voter)
+            .map(|(&id, (addr, _))| (id, addr.clone()))
+            .collect();
         self.meta_cache
             .apply_split_routes(parent_route, child_route);
-        Ok(())
+        self.host
+            .record_registry_state(child_id, RegistryShardState::Active { peers })
     }
 
     /// Evaluates `shard_id` against `split_threshold_bytes` (or runs unconditionally when `force == true`):
@@ -2189,6 +2238,10 @@ impl DurableCellManager {
             })?
         };
         let (ep, group, handler) = self.lookup_local_handle(shard_id)?;
+        if handler.key_range() != route.range || handler.has_restorable_split_fence(&group.engine())
+        {
+            return Ok(None);
+        }
         let mut live_routes = [route];
         self.overlay_live_membership(&mut live_routes);
         let mut live_route = live_routes.into_iter().next().unwrap();
@@ -2591,7 +2644,6 @@ impl DurableCellManager {
     /// child routes, adopts orphan child directories, and restores a parent range when a fence
     /// cannot be completed.
     async fn recover_incomplete_splits(&self) -> Result<()> {
-        let _ = self.reconcile_follower_split_routes();
         self.discard_incomplete_splitting_dirs()?;
 
         let plans: Vec<(u128, SplitPlanRecord)> = {
@@ -2603,6 +2655,22 @@ impl DurableCellManager {
                 .collect()
         };
         let mut resumed_children: HashSet<ShardId> = HashSet::new();
+        // The worker registers the group before promotion. If the parent
+        // changes leaders during promotion, keep using that same state machine.
+        for (_, plan) in &plans {
+            if let Some(group) = self.host.get_group(plan.child_shard_id) {
+                let handler: Arc<dyn std::any::Any + Send + Sync> =
+                    group.state_machine().handler().clone();
+                let handler = handler.downcast::<TxStateMachineHandler>().map_err(|_| {
+                    MetaDbError::ShardRoutingError("invalid split child handler".into())
+                })?;
+                self.handlers
+                    .write()
+                    .unwrap()
+                    .insert(plan.child_shard_id, handler);
+            }
+        }
+        self.reconcile_follower_split_routes()?;
         for (uuid, plan) in plans {
             match self.resume_planned_split(uuid, &plan).await {
                 Ok(()) => {}
@@ -2707,7 +2775,10 @@ impl DurableCellManager {
         }) else {
             return Ok(());
         };
-        if self.host.get_group(plan.parent_shard_id).is_none() {
+        let Some(parent) = self.host.get_group(plan.parent_shard_id) else {
+            return Ok(());
+        };
+        if parent.current_leader() != Some(self.host.node_id()) {
             return Ok(());
         }
         let interior = plan.split_key.as_slice() > parent_route.range.start_key.as_slice()
@@ -2717,11 +2788,7 @@ impl DurableCellManager {
                 .await?;
             return Ok(());
         }
-        let current = self
-            .host
-            .get_group(plan.parent_shard_id)
-            .map(|g| g.current_epoch().version)
-            .unwrap_or(0);
+        let current = parent.current_epoch().version;
         if current > plan.target_version {
             self.abort_unpublished_split_plan(request_uuid, plan.child_shard_id)
                 .await?;
@@ -2762,10 +2829,19 @@ impl DurableCellManager {
             .routes
             .contains_key(&child_shard_id);
         if !published {
-            self.handlers.write().unwrap().remove(&child_shard_id);
-            let _ = self.host.remove_and_gc_shard(child_shard_id).await;
+            self.discard_unpromoted_child(child_shard_id).await?;
         }
         self.drop_split_plan(request_uuid)
+    }
+
+    async fn discard_unpromoted_child(&self, id: ShardId) -> Result<()> {
+        // A different parent leader may already have completed this split.
+        // A stale local plan does not authorize removing a replicated voter.
+        if self.host.get_group(id).is_some_and(|g| g.voter_count() > 1) {
+            return Ok(());
+        }
+        self.handlers.write().unwrap().remove(&id);
+        self.host.remove_and_gc_shard(id).await
     }
 
     async fn resume_registry_pending(&self, already: &HashSet<ShardId>) -> Result<()> {
@@ -2798,7 +2874,10 @@ impl DurableCellManager {
             }) else {
                 continue;
             };
-            if self.host.get_group(parent_shard_id).is_none() {
+            let Some(parent) = self.host.get_group(parent_shard_id) else {
+                continue;
+            };
+            if parent.current_leader() != Some(self.host.node_id()) {
                 continue;
             }
             if split_key.is_empty() || target_version == 0 {
@@ -2806,17 +2885,9 @@ impl DurableCellManager {
             }
             if split_key.as_slice() <= parent_route.range.start_key.as_slice()
                 || split_key.as_slice() >= parent_route.range.end_key.as_slice()
+                || parent.current_epoch().version > target_version
             {
-                let _ = self.host.remove_and_gc_shard(child_id).await;
-                continue;
-            }
-            let current = self
-                .host
-                .get_group(parent_shard_id)
-                .map(|g| g.current_epoch().version)
-                .unwrap_or(0);
-            if current > target_version {
-                let _ = self.host.remove_and_gc_shard(child_id).await;
+                self.discard_unpromoted_child(child_id).await?;
                 continue;
             }
             let req_uuid = (child_id as u128) << 64 | target_version as u128;
@@ -2835,29 +2906,14 @@ impl DurableCellManager {
 
     async fn adopt_orphan_shard_dirs(&self) -> Result<()> {
         let known: HashSet<ShardId> = self.state.lock().unwrap().routes.keys().copied().collect();
-        let mut orphans = Vec::new();
-        let shards_root = self.host.data_dir().join("shards");
-        if shards_root.exists() {
-            for ent in fs::read_dir(&shards_root)? {
-                let ent = ent?;
-                if !ent.path().is_dir() {
-                    continue;
-                }
-                let name = ent.file_name().to_string_lossy().to_string();
-                if name.ends_with(".splitting") {
-                    continue;
-                }
-                let Ok(id) = name.parse::<ShardId>() else {
-                    continue;
-                };
-                if known.contains(&id) {
-                    continue;
-                }
-                if ent.path().join("lsm").exists() {
-                    orphans.push(id);
-                }
-            }
-        }
+        let mut orphans: Vec<_> = self
+            .handlers
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|id| !known.contains(id))
+            .copied()
+            .collect();
         if orphans.is_empty() {
             return Ok(());
         }
@@ -2871,59 +2927,57 @@ impl DurableCellManager {
             .cloned()
             .collect();
         for parent_route in parents {
-            let Some(handler) = self
-                .handlers
-                .read()
-                .unwrap()
-                .get(&parent_route.shard_id)
-                .cloned()
+            let Ok((epoch, parent, handler)) = self.lookup_local_handle(parent_route.shard_id)
             else {
                 continue;
             };
             let fenced = handler.key_range();
-            if fenced.end_key.as_slice() >= parent_route.range.end_key.as_slice() {
+            if parent.current_leader().is_none()
+                || fenced.end_key.as_slice() >= parent_route.range.end_key.as_slice()
+            {
                 continue;
             }
-            let target_version = self
-                .host
-                .get_group(parent_route.shard_id)
-                .map(|g| g.current_epoch().version)
-                .unwrap_or(parent_route.epoch.version);
-            let reg = self.host.registry_entries();
-            let child_id = reg
-                .iter()
-                .find_map(|(cid, st)| {
-                    if let RegistryShardState::PendingChildBoot {
-                        parent_shard_id,
-                        target_version: reg_ver,
-                        ..
-                    } = st
-                    {
-                        if *parent_shard_id == parent_route.shard_id
-                            && (*reg_ver == 0 || *reg_ver == target_version)
-                            && orphans.contains(cid)
-                        {
-                            return Some(*cid);
-                        }
-                    }
-                    None
-                })
-                .or_else(|| {
-                    if orphans.len() == 1 {
-                        let candidate = orphans[0];
-                        let epoch_matches = self
-                            .host
-                            .get_group(candidate)
-                            .is_none_or(|g| g.current_epoch().version == target_version);
-                        epoch_matches.then_some(candidate)
-                    } else {
-                        None
-                    }
-                });
-            let Some(child_id) = child_id else {
+            let target_version = epoch.version;
+            let Some(voters) = RaftShardSplitWorker::split_voters(&parent) else {
                 continue;
             };
-            if self.host.get_group(parent_route.shard_id).is_none() {
+            // A new parent leader may still be an empty learner of the
+            // child. Never bootstrap a second group from that directory.
+            let mut matches = orphans.iter().filter_map(|&id| {
+                let (child_epoch, child, child_handler) = self.lookup_local_handle(id).ok()?;
+                let range = child_handler.key_range();
+                (child_epoch.version == target_version
+                    && range.start_key == fenced.end_key
+                    && range.end_key == parent_route.range.end_key)
+                    .then_some((id, child, range))
+            });
+            let Some((child_id, child, range)) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some() {
+                return Err(MetaDbError::ShardRoutingError(
+                    "ambiguous split children".into(),
+                ));
+            }
+            // Parent and child elect independently. Only an existing child
+            // leader can resume a promotion interrupted by a restart.
+            if RaftShardSplitWorker::split_voters(&child).as_ref() != Some(&voters) {
+                if child.current_leader() == Some(self.host.node_id())
+                    && handler.has_restorable_split_fence(&parent.engine())
+                {
+                    RaftShardSplitWorker::promote_child(
+                        &self.host,
+                        self.cell_id,
+                        &child,
+                        &range,
+                        target_version,
+                        &voters,
+                    )
+                    .await?;
+                }
+                continue;
+            }
+            if parent.current_leader() != Some(self.host.node_id()) {
                 continue;
             }
             let req_uuid = (child_id as u128) << 64;

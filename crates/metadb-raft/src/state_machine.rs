@@ -1050,6 +1050,19 @@ impl ShardStateMachine {
         &self.shared.handler
     }
 
+    /// A joining replica must be reopenable even if it crashes before receiving
+    /// the first snapshot. This does not advance its applied index or membership.
+    pub fn persist_joining_descriptor(&self) -> Result<()> {
+        let _operation = self.shared.operation_lock.lock().unwrap();
+        let engine = self.engine();
+        let mut cp = engine.durable_checkpoint();
+        if cp.descriptor_bytes.is_empty() && cp.flushed_raft_index == 0 {
+            cp.descriptor_bytes = self.handler().encode_descriptor_bytes();
+            engine.persist_checkpoint(cp)?;
+        }
+        Ok(())
+    }
+
     pub fn flush_to_lsm(&self) -> Result<(u64, DurableShardCheckpoint)> {
         self.shared.flush_to_lsm()
     }
